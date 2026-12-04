@@ -138,28 +138,41 @@ class SettingsPage {
   private async saveSetting() {
     if (!this.setting || !this.settingId) return;
 
+    // Reload immediately before writing, and write back only the
+    // settings list: saving the whole cache would also write the
+    // last-selected dict as loaded here, erasing choices the popup
+    // recorded in the meantime.
     const cache = await loadCache();
     const settings = cache.settings ?? [];
     const settingIndex = settings.findIndex((s) => s.id === this.settingId);
 
-    if (settingIndex > -1) {
-      const updatedSetting = new Setting(
-        this.settingId,
-        this.nameInput.value,
-        this.urlPatternInput.value,
-        parseSelectorsInput(this.selectorsInput.value),
-        this.formatInput.value,
+    if (settingIndex === -1) {
+      // The setting was deleted (e.g. from the list view) after this
+      // window opened. Say so instead of silently doing nothing.
+      alert(
+        'This setting no longer exists. It may have been deleted in another window.',
       );
-      settings[settingIndex] = updatedSetting;
-      cache.settings = settings;
-      try {
-        await saveStorageData(cache);
-      } catch (e) {
-        alert(`Failed to save the setting: ${e}`);
-        return;
-      }
-      this.showSavedMessage();
+      return;
     }
+
+    const updatedSetting = new Setting(
+      this.settingId,
+      this.nameInput.value,
+      this.urlPatternInput.value,
+      parseSelectorsInput(this.selectorsInput.value),
+      this.formatInput.value,
+    );
+    settings[settingIndex] = updatedSetting;
+    try {
+      await saveStorageData({ settings });
+    } catch (e) {
+      alert(`Failed to save the setting: ${e}`);
+      return;
+    }
+    // Keep the in-memory copy current, so e.g. the Delete
+    // confirmation below refers to the setting by its new name.
+    this.setting = updatedSetting;
+    this.showSavedMessage();
   }
 
   private async deleteSetting() {
@@ -283,25 +296,33 @@ class SettingsPage {
 
   private async exportSettings() {
     const cache = await loadCache();
-    // Export only the settings data itself: internal keys (such as the
-    // picker's pending state) are not part of a settings backup.
+    // Export only the settings data itself: internal keys (such as
+    // the picker's pending state) are not part of a settings backup.
     const exportData = {
       settings: cache.settings,
       lastSelectedSettingIdDict: cache.lastSelectedSettingIdDict,
     };
-    const dataStr = 'data:text/json;charset=utf-8,' +
-      encodeURIComponent(JSON.stringify(exportData, null, 2));
+    // Go through a Blob: a data: URL has a length limit that a large
+    // settings backup can exceed, silently truncating the export.
+    const blob = new Blob([JSON.stringify(exportData, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
     const downloadAnchorNode = document.createElement('a');
-    downloadAnchorNode.setAttribute('href', dataStr);
+    downloadAnchorNode.setAttribute('href', url);
     downloadAnchorNode.setAttribute('download', 'pickcopy_settings.json');
     document.body.appendChild(downloadAnchorNode);
     downloadAnchorNode.click();
     downloadAnchorNode.remove();
+    URL.revokeObjectURL(url);
   }
 
   private handleFileImport(event: Event) {
     const target = event.target as HTMLInputElement;
     const file = target.files?.[0];
+    // Reset the input so choosing the same file again fires 'change'
+    // (and re-imports) instead of being silently ignored.
+    target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
@@ -324,7 +345,7 @@ class SettingsPage {
     reader.readAsText(file);
   }
 
-  private handleTextImport(event: Event) {
+  private async handleTextImport(event: Event) {
     const target = event.target as HTMLTextAreaElement;
     const json = target.value;
     if (!json.trim()) return;
@@ -335,9 +356,14 @@ class SettingsPage {
     );
     const mode = modeInput?.trim() as 'overwrite' | 'newId' | 'ignore' | null;
     if (mode && ['overwrite', 'newId', 'ignore'].includes(mode)) {
-      this.importSettings(json, mode);
-      this.importTextArea.value = '';
-      this.importTextArea.style.display = 'none';
+      // Clear the pasted text only once the import actually
+      // succeeded, so a failed import can be fixed and retried
+      // instead of re-pasted.
+      const succeeded = await this.importSettings(json, mode);
+      if (succeeded) {
+        this.importTextArea.value = '';
+        this.importTextArea.style.display = 'none';
+      }
     } else if (modeInput !== null) {
       alert('Invalid mode. Import cancelled.');
     }
@@ -346,7 +372,7 @@ class SettingsPage {
   private async importSettings(
     json: string,
     mode: 'overwrite' | 'newId' | 'ignore',
-  ) {
+  ): Promise<boolean> {
     try {
       const importedData: unknown = JSON.parse(json);
       // All entries are validated and normalized (invalid entries are
@@ -355,9 +381,12 @@ class SettingsPage {
 
       if (importedSettings.length === 0) {
         alert('No settings found in the imported data.');
-        return;
+        return false;
       }
 
+      // Reload immediately before writing, and write back only the
+      // settings list (see saveSetting): the dict in this snapshot
+      // must not overwrite choices the popup recorded meanwhile.
       const cache = await loadCache();
       const currentSettings = cache.settings ?? [];
       const currentSettingsMap = new Map(currentSettings.map((s) => [s.id, s]));
@@ -380,12 +409,15 @@ class SettingsPage {
         }
       }
 
-      cache.settings = Array.from(currentSettingsMap.values());
-      await saveStorageData(cache);
+      await saveStorageData({
+        settings: Array.from(currentSettingsMap.values()),
+      });
       alert('Settings imported successfully!');
       this.loadAllSettingsList();
+      return true;
     } catch (e) {
       alert(`Failed to import settings: ${e}`);
+      return false;
     }
   }
 }

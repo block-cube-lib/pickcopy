@@ -181,11 +181,17 @@ const PICKER_UI_ATTRIBUTE = 'data-copy-picker-ui';
 
 type PickerState = {
   settingId: string;
-  highlighted: HTMLElement | null;
+  highlighted: Element | null;
   previousOutline: string;
+  previousOutlinePriority: string;
   previousOutlineOffset: string;
+  previousOutlineOffsetPriority: string;
   overlay: HTMLDivElement;
-  listeners: { type: string; handler: (event: Event) => void }[];
+  listeners: {
+    type: string;
+    handler: (event: Event) => void;
+    options: AddEventListenerOptions;
+  }[];
 };
 
 let pickerState: PickerState | null = null;
@@ -210,10 +216,40 @@ function isPickerUiTarget(target: EventTarget | null): boolean {
   return target.closest(`[${PICKER_UI_ATTRIBUTE}]`) !== null;
 }
 
+// The element's inline style, or null when it has none. HTML and SVG
+// elements expose `style`; other elements (e.g. some XML elements)
+// may not, and touching `.style` on those must not throw.
+function styleOf(element: Element): CSSStyleDeclaration | null {
+  const style = (element as HTMLElement).style;
+  return style !== undefined && style !== null ? style : null;
+}
+
 function clearHighlight(state: PickerState) {
   if (state.highlighted) {
-    state.highlighted.style.outline = state.previousOutline;
-    state.highlighted.style.outlineOffset = state.previousOutlineOffset;
+    const style = styleOf(state.highlighted);
+    if (style) {
+      // Restore the exact previous declarations, including any
+      // !important priority: assigning '' to a property whose page
+      // value was !important (or vice versa) would corrupt it.
+      if (state.previousOutline === '') {
+        style.removeProperty('outline');
+      } else {
+        style.setProperty(
+          'outline',
+          state.previousOutline,
+          state.previousOutlinePriority,
+        );
+      }
+      if (state.previousOutlineOffset === '') {
+        style.removeProperty('outline-offset');
+      } else {
+        style.setProperty(
+          'outline-offset',
+          state.previousOutlineOffset,
+          state.previousOutlineOffsetPriority,
+        );
+      }
+    }
     state.highlighted = null;
   }
 }
@@ -222,8 +258,8 @@ function stopPickMode() {
   if (!pickerState) {
     return;
   }
-  for (const { type, handler } of pickerState.listeners) {
-    document.removeEventListener(type, handler, true);
+  for (const { type, handler, options } of pickerState.listeners) {
+    window.removeEventListener(type, handler, options);
   }
   clearHighlight(pickerState);
   pickerState.overlay.remove();
@@ -284,7 +320,9 @@ function startPickMode(settingId: string) {
     settingId,
     highlighted: null,
     previousOutline: '',
+    previousOutlinePriority: '',
     previousOutlineOffset: '',
+    previousOutlineOffsetPriority: '',
     overlay,
     listeners: [],
   };
@@ -297,15 +335,27 @@ function startPickMode(settingId: string) {
     if (isPickerUiTarget(mouseEvent.target)) {
       return;
     }
-    const target = mouseEvent.target as HTMLElement;
-    if (state.highlighted !== target) {
-      clearHighlight(state);
-      state.previousOutline = target.style.outline;
-      state.previousOutlineOffset = target.style.outlineOffset;
-      target.style.outline = '2px solid #2196f3';
-      target.style.outlineOffset = '1px';
-      state.highlighted = target;
+    const target = mouseEvent.target;
+    if (state.highlighted === target) {
+      // Same element as the last move: the highlight and the selector
+      // are already in place. Regenerating the selector here would
+      // run querySelectorAll on every pixel of movement and make
+      // large pages stutter, so only a target change does work.
+      return;
     }
+    clearHighlight(state);
+    const style = styleOf(target);
+    if (style) {
+      state.previousOutline = style.getPropertyValue('outline');
+      state.previousOutlinePriority = style.getPropertyPriority('outline');
+      state.previousOutlineOffset = style.getPropertyValue('outline-offset');
+      state.previousOutlineOffsetPriority = style.getPropertyPriority(
+        'outline-offset',
+      );
+      style.setProperty('outline', '2px solid #2196f3');
+      style.setProperty('outline-offset', '1px');
+    }
+    state.highlighted = target;
     try {
       overlay.textContent = generateSelector(target);
     } catch {
@@ -331,29 +381,65 @@ function startPickMode(settingId: string) {
     confirmPick(state, event.target);
   };
 
+  // A tap is the touch equivalent of a click: swallowing touchstart
+  // suppresses the compatibility mouse events, so the pick is
+  // confirmed here, at the touch point.
+  const onTouchEnd = (event: Event) => {
+    swallowEvent(event);
+    const touch = (event as TouchEvent).changedTouches[0];
+    if (!touch) {
+      return;
+    }
+    const target = document.elementFromPoint(touch.clientX, touch.clientY);
+    if (!target || isPickerUiTarget(target)) {
+      return;
+    }
+    confirmPick(state, target);
+  };
+
   const onKeyDown = (event: Event) => {
+    // While picking, no key input should reach the page (it could
+    // submit forms, close dialogs, ...). Escape additionally ends
+    // the pick session.
+    swallowEvent(event);
     const keyEvent = event as KeyboardEvent;
     if (keyEvent.key === 'Escape') {
-      keyEvent.preventDefault();
-      keyEvent.stopImmediatePropagation();
       stopPickMode();
       void removePendingPick();
     }
   };
 
+  const capture: AddEventListenerOptions = { capture: true };
+  // Touch listeners must not be passive: Chrome treats window-level
+  // touchstart/touchmove listeners as passive by default, which would
+  // silently ignore the preventDefault() that swallowing relies on.
+  const captureNoPassive: AddEventListenerOptions = {
+    capture: true,
+    passive: false,
+  };
   state.listeners = [
-    { type: 'mousemove', handler: onMouseMove },
-    { type: 'mousedown', handler: onPress },
-    { type: 'mouseup', handler: onPress },
-    { type: 'pointerdown', handler: onPress },
-    { type: 'pointerup', handler: onPress },
-    { type: 'click', handler: onClick },
-    { type: 'keydown', handler: onKeyDown },
+    { type: 'mousemove', handler: onMouseMove, options: capture },
+    { type: 'mousedown', handler: onPress, options: capture },
+    { type: 'mouseup', handler: onPress, options: capture },
+    { type: 'pointerdown', handler: onPress, options: capture },
+    { type: 'pointerup', handler: onPress, options: capture },
+    { type: 'click', handler: onClick, options: capture },
+    { type: 'contextmenu', handler: onPress, options: capture },
+    { type: 'auxclick', handler: onPress, options: capture },
+    { type: 'dblclick', handler: onPress, options: capture },
+    { type: 'touchstart', handler: onPress, options: captureNoPassive },
+    { type: 'touchmove', handler: onPress, options: captureNoPassive },
+    { type: 'touchend', handler: onTouchEnd, options: captureNoPassive },
+    { type: 'touchcancel', handler: onPress, options: captureNoPassive },
+    { type: 'keydown', handler: onKeyDown, options: capture },
   ];
 
   pickerState = state;
-  for (const { type, handler } of state.listeners) {
-    document.addEventListener(type, handler, true);
+  // Registered on window (not document) in the capture phase, so the
+  // swallowing runs before any capture listener the page itself put
+  // on window and the event never reaches the page's handlers.
+  for (const { type, handler, options } of state.listeners) {
+    window.addEventListener(type, handler, options);
   }
 }
 

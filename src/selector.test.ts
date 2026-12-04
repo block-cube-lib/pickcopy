@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { generateSelector } from './selector.ts';
+import { escapeIdentFallback, generateSelector } from './selector.ts';
 
 describe('generateSelector', () => {
   it('returns #id when the id is unique', () => {
@@ -64,5 +64,80 @@ describe('generateSelector', () => {
     expect(selector).toContain(' > ');
     expect(document.querySelectorAll(selector)).toHaveLength(1);
     expect(document.querySelector(selector)).toBe(element);
+  });
+
+  it('handles <html> and <body> as targets', () => {
+    document.body.innerHTML = '<p>x</p>';
+    expect(generateSelector(document.documentElement)).toBe('html');
+    expect(generateSelector(document.body)).toBe('body');
+  });
+
+  it('generates selectors for SVG elements', () => {
+    document.body.innerHTML =
+      '<svg><circle r="4"></circle><circle r="2"></circle></svg>';
+    const element = document.querySelectorAll('circle')[1];
+    const selector = generateSelector(element);
+    expect(document.querySelectorAll(selector)).toHaveLength(1);
+    expect(document.querySelector(selector)).toBe(element);
+  });
+
+  it('keeps the case of case-sensitive XML tag names', () => {
+    const xmlDoc = new DOMParser().parseFromString(
+      '<root><FooBar>a</FooBar><FooBar>b</FooBar></root>',
+      'text/xml',
+    );
+    const element = xmlDoc.querySelectorAll('FooBar')[1];
+    const selector = generateSelector(element, xmlDoc);
+    expect(selector).toContain('FooBar');
+    expect(selector).not.toContain('foobar');
+    expect(xmlDoc.querySelectorAll(selector)).toHaveLength(1);
+    expect(xmlDoc.querySelector(selector)).toBe(element);
+  });
+
+  it('escapes a class containing "@" so it round-trips', () => {
+    document.body.innerHTML =
+      '<div class="@container">x</div><div>y</div>';
+    const element = document.querySelector('div')!;
+    const selector = generateSelector(element);
+    expect(selector).toContain('\\@container');
+    expect(document.querySelectorAll(selector)).toHaveLength(1);
+    expect(document.querySelector(selector)).toBe(element);
+  });
+
+  it('falls back to the full path when no unique selector exists', () => {
+    // A detached element can never be matched by a document query, so
+    // no candidate is unique and the full ancestor path is returned.
+    const parent = document.createElement('main');
+    const child = document.createElement('article');
+    parent.appendChild(child);
+    expect(generateSelector(child)).toBe('main > article');
+  });
+});
+
+describe('escapeIdentFallback', () => {
+  it('escapes a lone "-"', () => {
+    expect(escapeIdentFallback('-')).toBe('\\-');
+  });
+
+  it('escapes a digit after a leading "-" as a code point', () => {
+    expect(escapeIdentFallback('-1')).toBe('-\\31 ');
+    expect(escapeIdentFallback('-a')).toBe('-a');
+  });
+
+  it('escapes a leading digit as a code point', () => {
+    expect(escapeIdentFallback('1st')).toBe('\\31 st');
+  });
+
+  it('escapes control characters as code points', () => {
+    expect(escapeIdentFallback('a\x01b')).toBe('a\\1 b');
+    expect(escapeIdentFallback('a\x7fb')).toBe('a\\7f b');
+  });
+
+  it('escapes "@" with a plain backslash', () => {
+    expect(escapeIdentFallback('@container')).toBe('\\@container');
+  });
+
+  it('leaves identifier-safe characters untouched', () => {
+    expect(escapeIdentFallback('a-b_c9Z')).toBe('a-b_c9Z');
   });
 });

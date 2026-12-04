@@ -89,6 +89,7 @@ const POPUP_DOM = `
   <textarea id="format"></textarea>
   <div id="savedMessage"></div>
   <div id="copiedMessage"></div>
+  <div id="errorMessage"></div>
 `;
 
 type AppInternals = {
@@ -198,5 +199,36 @@ describe('applyPendingPickedSelectors', () => {
       { settingId: 's1', selector: '#a' },
     ]);
     expect(store.pendingPick).toEqual({ settingId: 's1' });
+  });
+
+  it('merges into the latest stored settings instead of writing back its stale cache', async () => {
+    // The settings window added another setting after this popup's
+    // model/cache was loaded: it exists in storage but not in the
+    // popup's in-memory list.
+    store.settings = [
+      structuredClone(storedSetting),
+      {
+        id: 's2',
+        name: 'Added meanwhile',
+        urlPattern: '*',
+        selectors: ['#keep'],
+        format: '{0}',
+      },
+    ];
+    const { app } = makeApp();
+
+    const applied = await app.applyPendingPickedSelectors();
+
+    expect(applied).toBe('s1');
+    const settings = store.settings as {
+      id: string;
+      selectors: string[];
+    }[];
+    // The concurrently added setting survives untouched, and the
+    // pick landed on the fresh copy of s1.
+    expect(settings.find((s) => s.id === 's2')?.selectors).toEqual([
+      '#keep',
+    ]);
+    expect(settings.find((s) => s.id === 's1')?.selectors).toEqual(['#a']);
   });
 });

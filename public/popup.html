@@ -186,12 +186,18 @@
         color: green;
         font-weight: bold;
       }
+
+      #errorMessage {
+        color: #d32f2f;
+        margin-bottom: 8px;
+      }
     </style>
   </head>
   <body>
     <header class="popup-header">
       <h3>PickCopy</h3>
       <button id="copyButton">Copy to Clipboard</button>
+      <div class="message" id="errorMessage"></div>
     </header>
 
     <main class="popup-main">
@@ -244,6 +250,6 @@
       <a id="allSettingsLink" href="settings.html" target="_blank"
       >View All Settings</a>
     </footer>
-    <script type="module" src="./popup.js"></script>
+    <script src="./popup.js"></script>
   </body>
 </html>

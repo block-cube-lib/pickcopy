@@ -102,9 +102,12 @@ async function saveStorageData(data: object): Promise<void> {
   const record = data as { [key: string]: unknown };
   const toWrite: { [key: string]: unknown } = {};
   if ('settings' in record) {
-    toWrite.settings = Array.isArray(record.settings)
-      ? record.settings
-      : [];
+    // A non-array `settings` value is a caller bug; never let it
+    // reach storage, where writing [] would silently erase every
+    // saved setting. The key is simply left out of the write.
+    if (Array.isArray(record.settings)) {
+      toWrite.settings = record.settings;
+    }
   }
   if ('lastSelectedSettingIdDict' in record) {
     toWrite.lastSelectedSettingIdDict = isRecord(
@@ -169,9 +172,22 @@ async function loadPendingPickedSelectors(): Promise<
 async function addPendingPickedSelector(
   entry: PendingPickedSelector,
 ): Promise<void> {
+  // Re-read the list immediately before writing and merge into it:
+  // chrome.storage has no compare-and-swap, so writing back a list
+  // loaded earlier could drop picks another context appended in the
+  // meantime. Entries are de-duplicated by (settingId, selector) so
+  // a repeated pick of the same element does not pile up.
   const picked = await loadPendingPickedSelectors();
-  picked.push(entry);
-  await chrome.storage.local.set({ pendingPickedSelectors: picked });
+  const seen = new Set<string>();
+  const merged: PendingPickedSelector[] = [];
+  for (const existing of [...picked, entry]) {
+    const key = `${existing.settingId}\n${existing.selector}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(existing);
+    }
+  }
+  await chrome.storage.local.set({ pendingPickedSelectors: merged });
 }
 
 // Removes both pending keys (after the popup applied the picks, or when

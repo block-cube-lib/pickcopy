@@ -5,6 +5,7 @@ import {
   loadPendingPickedSelectors,
   loadPendingPick,
   loadStorageData,
+  removePendingPick,
   savePendingPick,
   saveStorageData,
 } from './storage.ts';
@@ -155,6 +156,27 @@ describe('saveStorageData key scoping', () => {
     expect(Object.keys(payload)).toEqual(['lastSelectedSettingIdDict']);
     expect(localStore.settings).toEqual([aSetting]);
   });
+
+  it('never lets a non-array settings value erase the stored settings', async () => {
+    localStore.settings = [aSetting];
+    // A caller bug ({ settings: undefined }) must not turn into a
+    // write of [] that wipes every saved setting.
+    await saveStorageData({ settings: undefined });
+    expect(localArea.set).not.toHaveBeenCalled();
+    expect(localStore.settings).toEqual([aSetting]);
+
+    await saveStorageData({ settings: 'not-an-array' });
+    expect(localArea.set).not.toHaveBeenCalled();
+    expect(localStore.settings).toEqual([aSetting]);
+  });
+
+  it('propagates storage write failures to the caller', async () => {
+    localArea.set.mockRejectedValueOnce(
+      new Error('QUOTA_BYTES quota exceeded'),
+    );
+    await expect(saveStorageData({ settings: [aSetting] })).rejects
+      .toThrow('QUOTA_BYTES');
+  });
 });
 
 describe('pending pick helpers', () => {
@@ -176,5 +198,50 @@ describe('pending pick helpers', () => {
     await clearPendingPickState();
     expect(await loadPendingPick()).toBeNull();
     expect(await loadPendingPickedSelectors()).toEqual([]);
+  });
+
+  it('filters invalid entries out of the picked selectors', async () => {
+    localStore.pendingPickedSelectors = [
+      { settingId: 'abc', selector: '#a' },
+      null,
+      'junk',
+      { settingId: 42, selector: '#b' },
+      { settingId: 'abc' },
+      { selector: '#c' },
+      { settingId: 'def', selector: '#d', extra: true },
+    ];
+    expect(await loadPendingPickedSelectors()).toEqual([
+      { settingId: 'abc', selector: '#a' },
+      { settingId: 'def', selector: '#d', extra: true },
+    ]);
+  });
+
+  it('removePendingPick removes only the pending pick, not the picks', async () => {
+    await savePendingPick({ settingId: 'abc' });
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#a' });
+
+    await removePendingPick();
+
+    expect(await loadPendingPick()).toBeNull();
+    expect(await loadPendingPickedSelectors()).toEqual([
+      { settingId: 'abc', selector: '#a' },
+    ]);
+  });
+
+  it('addPendingPickedSelector merges into the stored list and de-duplicates', async () => {
+    // Entries another context stored after this module was loaded
+    // are kept, and picking the same element twice stores it once.
+    localStore.pendingPickedSelectors = [
+      { settingId: 'other', selector: '#theirs' },
+    ];
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#a' });
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#a' });
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#b' });
+
+    expect(await loadPendingPickedSelectors()).toEqual([
+      { settingId: 'other', selector: '#theirs' },
+      { settingId: 'abc', selector: '#a' },
+      { settingId: 'abc', selector: '#b' },
+    ]);
   });
 });

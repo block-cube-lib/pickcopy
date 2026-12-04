@@ -110,6 +110,7 @@ class View {
   readonly formatInput: HTMLTextAreaElement;
   readonly savedMessage: HTMLElement;
   readonly copiedMessage: HTMLElement;
+  readonly errorMessage: HTMLElement;
 
   constructor() {
     this.customSettingView = document.getElementById(
@@ -158,6 +159,7 @@ class View {
     ) as HTMLTextAreaElement;
     this.savedMessage = document.getElementById('savedMessage')!;
     this.copiedMessage = document.getElementById('copiedMessage')!;
+    this.errorMessage = document.getElementById('errorMessage')!;
   }
 
   showCopiedMessage() {
@@ -168,11 +170,20 @@ class View {
     this.showElement(this.savedMessage);
   }
 
-  private showElement(element: HTMLElement) {
+  // Errors are shown inline instead of via alert(): an alert dialog
+  // can make the popup lose focus and close, leaving the message
+  // unread. Errors stay up longer than the success confirmations so
+  // they can actually be read.
+  showErrorMessage(text: string) {
+    this.errorMessage.textContent = text;
+    this.showElement(this.errorMessage, 4000);
+  }
+
+  private showElement(element: HTMLElement, durationMs = 1500) {
     element.style.display = 'block';
     setTimeout(() => {
       element.style.display = 'none';
-    }, 1500);
+    }, durationMs);
   }
 
   updateSettingValue(setting: Setting) {
@@ -206,6 +217,21 @@ class View {
 }
 
 type Dictionary<KT extends string, VT> = Record<KT, VT>;
+
+// The hostname of an http(s) URL, or null when the URL is empty, not
+// http(s), or malformed. `new URL()` throws on malformed input, and
+// an uncaught throw here would abort popup initialization or a
+// setting switch, so parsing always goes through this helper.
+function hostnameOf(url: string): string | null {
+  if (!url || !url.startsWith('http')) {
+    return null;
+  }
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
+}
 
 class StorageCache {
   settings: Setting[];
@@ -308,12 +334,11 @@ class Model {
   }
 
   async loadLastSelectedSettingIdFromChromeStorage(url: string) {
-    // Return null if the URL is empty or not a valid HTTP/HTTPS URL.
-    if (!url || !url.startsWith('http')) {
+    // Return null if the URL is empty, not HTTP/HTTPS, or malformed.
+    const domain = hostnameOf(url);
+    if (domain === null) {
       return null;
     }
-
-    const domain = new URL(url).hostname;
     const storageCache = await this.loadStorageCacheFromChromeStorage();
     if (storageCache === undefined) {
       return null;
@@ -327,12 +352,11 @@ class Model {
     url: string,
     settingId: string,
   ) {
-    // Do not save if the URL is empty or not a valid HTTP/HTTPS URL.
-    if (!url || !url.startsWith('http')) {
+    // Do not save if the URL is empty, not HTTP/HTTPS, or malformed.
+    const domain = hostnameOf(url);
+    if (domain === null) {
       return;
     }
-
-    const domain = new URL(url).hostname;
     const storageCache = await this.loadStorageCacheFromChromeStorage();
     if (storageCache === undefined) {
       return;
@@ -443,6 +467,7 @@ class App {
         this.model.currentSetting = setting;
         await this.updateSettingSelector();
         this.view.updateSettingValue(setting);
+        await this.updatePreview();
       },
     );
 
@@ -454,7 +479,9 @@ class App {
     this.view.editInWindowButton.addEventListener('click', async () => {
       const settingId = this.model.currentSetting.id;
       if (isPresetSetting(settingId)) {
-        alert('Preset settings cannot be edited in a new window.');
+        this.view.showErrorMessage(
+          'Preset settings cannot be edited in a new window.',
+        );
         return;
       }
       // Persist first (including a brand-new, not yet saved setting):
@@ -465,10 +492,12 @@ class App {
         await this.model.saveCurrentSettingToChromeStorage();
       } catch (error) {
         console.error(`Failed to save setting before editing: ${error}`);
-        alert('Failed to save the setting.');
+        this.view.showErrorMessage('Failed to save the setting.');
         return;
       }
-      const url = chrome.runtime.getURL(`settings.html?id=${settingId}`);
+      const url = chrome.runtime.getURL(
+        `settings.html?id=${encodeURIComponent(settingId)}`,
+      );
       chrome.windows.create({
         url: url,
         type: 'popup',
@@ -563,6 +592,33 @@ class App {
       option.selected = setting.id === this.model.currentSetting.id;
     }
 
+    // When the filter excludes the current setting, the <select>
+    // would show nothing selected while the form and preview still
+    // display the excluded setting. Fall back to Default (or the
+    // first visible setting) and sync the form and preview with it,
+    // so what is selected is always what is shown. Unsaved settings
+    // (just created with the + button) are exempt: they are not in
+    // the list because of the filter, not because the selection is
+    // stale, and the add flow syncs the form itself.
+    const currentIsSavedOrPreset = isPresetSetting(
+        this.model.currentSetting.id,
+      ) ||
+      this.model.storageCache.settings.some((s) =>
+        s.id === this.model.currentSetting.id
+      );
+    if (
+      currentIsSavedOrPreset &&
+      filteredSettings.length > 0 &&
+      !filteredSettings.some((s) => s.id === this.model.currentSetting.id)
+    ) {
+      const fallback = filteredSettings.find((s) =>
+        s.id === DefaultSetting.id
+      ) ?? filteredSettings[0];
+      this.model.selectSetting(fallback.id);
+      this.view.updateSettingValue(this.model.currentSetting);
+      void this.updatePreview();
+    }
+
     this.view.settingSelector.value = this.model.currentSetting.id;
   }
 
@@ -623,21 +679,27 @@ class App {
       if (!setting.selectors.includes(entry.selector)) {
         setting.selectors.push(entry.selector);
       }
-      // Mirror the change into the storage copy so it can be persisted.
-      const stored = this.model.storageCache.settings.find((s) =>
-        s.id === entry.settingId
-      );
-      if (stored) {
-        stored.selectors = setting.selectors;
-      }
       appliedSettingId = entry.settingId;
     }
 
     if (appliedSettingId !== null) {
       try {
-        await saveStorageData({
-          settings: this.model.storageCache.settings,
-        });
+        // Persist against a fresh read, not the cache loaded at
+        // initialization: the settings window may have edited,
+        // deleted or imported settings in the meantime, and writing
+        // the stale cache back would silently undo that. The picks
+        // are merged into the fresh settings; picks whose target was
+        // deleted meanwhile are discarded with it.
+        const fresh = await loadStorageData();
+        for (const entry of picked) {
+          const stored = fresh.settings.find((s) => s.id === entry.settingId);
+          if (stored && !stored.selectors.includes(entry.selector)) {
+            stored.selectors.push(entry.selector);
+          }
+        }
+        await saveStorageData({ settings: fresh.settings });
+        this.model.storageCache.settings =
+          fresh.settings as unknown as Setting[];
       } catch (error) {
         console.error(`Failed to save picked selector: ${error}`);
         // Do not clear the pending state: the picks were never
@@ -650,13 +712,16 @@ class App {
   }
 
   async startElementPick() {
+    const previousSetting = this.model.currentSetting;
+    let createdSetting: Setting | null = null;
     // Presets have no editable selectors: create a new custom setting
     // for the current URL first (same behaviour as the + button).
-    if (isPresetSetting(this.model.currentSetting.id)) {
+    if (isPresetSetting(previousSetting.id)) {
       const setting = Setting.createNew();
       setting.urlPattern = this.model.currentUrl;
       this.model.addSetting(setting);
       this.model.currentSetting = setting;
+      createdSetting = setting;
     } else {
       // Take over any unsaved edits shown in the form.
       this.syncCurrentSettingFromForm();
@@ -668,7 +733,8 @@ class App {
       await this.model.saveCurrentSettingToChromeStorage();
     } catch (error) {
       console.error(`Failed to save setting before picking: ${error}`);
-      alert('Failed to save the setting.');
+      await this.rollbackPickCreation(createdSetting, previousSetting);
+      this.view.showErrorMessage('Failed to save the setting.');
       return;
     }
 
@@ -683,7 +749,8 @@ class App {
     if (!response || !response.isSuccess) {
       // The content script is not available on this page.
       await removePendingPick();
-      alert(
+      await this.rollbackPickCreation(createdSetting, previousSetting);
+      this.view.showErrorMessage(
         'Could not start the element picker on this page.',
       );
       return;
@@ -692,12 +759,46 @@ class App {
     window.close();
   }
 
+  // Undoes the empty setting startElementPick created for a preset
+  // when picking could not start: without this, every failed attempt
+  // would leave another empty setting behind, and the selector list
+  // would no longer match the popup's internal state. The setting is
+  // removed from the model and (if it was already saved) from
+  // storage, the previous selection is restored, and the UI is
+  // re-rendered from the model.
+  private async rollbackPickCreation(
+    createdSetting: Setting | null,
+    previousSetting: Setting,
+  ) {
+    if (createdSetting === null) {
+      // Nothing was created; just re-render the form from the model.
+      this.view.updateSettingValue(this.model.currentSetting);
+      return;
+    }
+    this.model.settings = this.model.settings.filter((s) =>
+      s.id !== createdSetting.id
+    );
+    this.model.currentSetting = previousSetting;
+    try {
+      const cache = await this.model.loadStorageCacheFromChromeStorage();
+      cache.settings = cache.settings.filter((s) =>
+        s.id !== createdSetting.id
+      );
+      await saveStorageData({ settings: cache.settings });
+      this.model.storageCache = cache;
+    } catch (error) {
+      console.error(`Failed to roll back the pick setting: ${error}`);
+    }
+    await this.updateSettingSelector();
+    this.view.updateSettingValue(previousSetting);
+  }
+
   async copyToClipboard() {
     const text = await this.getText();
     if (text === null) {
       // No response from the content script (e.g. chrome:// pages,
       // the Web Store or PDF viewer): do not copy an empty string.
-      alert(
+      this.view.showErrorMessage(
         'Could not read this page. Copying is not available on this page.',
       );
       return;
@@ -709,7 +810,7 @@ class App {
       this.view.showCopiedMessage();
     } catch (error) {
       console.error(`Failed to write to clipboard: ${error}`);
-      alert('Failed to copy to the clipboard.');
+      this.view.showErrorMessage('Failed to copy to the clipboard.');
     }
   }
 
@@ -731,7 +832,7 @@ class App {
       await this.model.saveCurrentSettingToChromeStorage();
     } catch (error) {
       console.error(`Failed to save setting: ${error}`);
-      alert('Failed to save the setting.');
+      this.view.showErrorMessage('Failed to save the setting.');
       return;
     }
     // Remember the saved setting as this domain's last selection, so
@@ -756,14 +857,19 @@ class App {
     }, 1500);
   }
 
+  // Monotonic sequence for preview requests: getText() answers
+  // asynchronously, and a slow answer for an earlier selection must
+  // not overwrite the preview of a newer one.
+  private previewRequestSequence = 0;
+
   async updatePreview() {
+    const requestId = ++this.previewRequestSequence;
     const text = await this.getText() ?? '';
+    if (requestId !== this.previewRequestSequence) {
+      return; // A newer preview was requested in the meantime.
+    }
     this.view.preview.value = text;
     debugLog(`Preview updated: ${text}`);
-    requestAnimationFrame(() => {
-      this.view.preview.value = text;
-      debugLog(`Preview updated in rAF: ${text}`);
-    });
   }
 
   async getText(): Promise<string | null> {

@@ -11,19 +11,37 @@
 // Fallback identifier escaping, used only when CSS.escape is not
 // available. The standard CSS.escape is preferred; this fallback exists
 // because some environments do not provide it (notably jsdom, which the
-// unit tests run in, has no CSS.escape).
+// unit tests run in, has no CSS.escape). It follows the CSSOM
+// "serialize an identifier" algorithm: control characters and digits
+// in leading positions are escaped as code points ("\31 " style), a
+// lone "-" is escaped as "\-", and any other character that is not
+// identifier-safe gets a plain backslash escape.
 function escapeIdentFallback(value: string): string {
   let result = '';
   for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
     const ch = value[i];
-    if (/[a-zA-Z0-9_-]/.test(ch)) {
-      // A leading digit is not valid in an identifier; escape it as a
-      // code point (e.g. "1" -> "\31 ").
-      if (i === 0 && /[0-9]/.test(ch)) {
-        result += `\\3${ch} `;
-      } else {
-        result += ch;
-      }
+    if (code === 0x00) {
+      // NULL is serialized as the replacement character.
+      result += '�';
+    } else if (
+      (code >= 0x01 && code <= 0x1f) || code === 0x7f ||
+      // A digit as the first character, or as the second character
+      // after a leading "-", would be read as part of an escape or a
+      // dimension, so it is escaped as a code point.
+      (i === 0 && code >= 0x30 && code <= 0x39) ||
+      (i === 1 && code >= 0x30 && code <= 0x39 && value[0] === '-')
+    ) {
+      result += `\\${code.toString(16)} `;
+    } else if (i === 0 && ch === '-' && value.length === 1) {
+      result += '\\-';
+    } else if (
+      code >= 0x80 || ch === '-' || ch === '_' ||
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a)
+    ) {
+      result += ch;
     } else {
       result += `\\${ch}`;
     }
@@ -50,7 +68,15 @@ function classNamesOf(element: Element): string[] {
 // One path segment for an element: tag name, its classes, and
 // :nth-of-type() when siblings share the same tag name.
 function segmentOf(element: Element): string {
-  const tag = element.tagName.toLowerCase();
+  // HTML elements report tagName in uppercase and selectors match
+  // them case-insensitively, so lowercase for a canonical form. In
+  // XML and SVG documents tag names are case-sensitive (e.g. an SVG
+  // <foreignObject> or an XML <FooBar>), and lowercasing there would
+  // produce a selector that matches nothing, so keep the original
+  // case outside the HTML namespace.
+  const tag = element.namespaceURI === 'http://www.w3.org/1999/xhtml'
+    ? element.tagName.toLowerCase()
+    : element.tagName;
   let segment = tag;
   const classes = classNamesOf(element);
   if (classes.length > 0) {
@@ -111,4 +137,4 @@ function generateSelector(element: Element, doc: Document = document): string {
   return segments.join(' > ');
 }
 
-export { generateSelector };
+export { escapeIdentFallback, generateSelector };

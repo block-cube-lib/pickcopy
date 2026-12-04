@@ -13,6 +13,17 @@ describe('parseSelectorsInput', () => {
   it('returns [] for empty input', () => {
     expect(parseSelectorsInput('')).toEqual([]);
   });
+
+  it('trims each line and tolerates CRLF input', () => {
+    expect(parseSelectorsInput('  h1  \r\n\r\n\tp.x \n')).toEqual([
+      'h1',
+      'p.x',
+    ]);
+    expect(parseSelectorsInput('a@href\r\nspan')).toEqual([
+      'a@href',
+      'span',
+    ]);
+  });
 });
 
 describe('Setting.createNew', () => {
@@ -67,5 +78,52 @@ describe('Setting.isUrlMatched', () => {
   it('returns false when urlPattern is empty', () => {
     const setting = new Setting('1', 'Test', '', [], '');
     expect(setting.isUrlMatched('https://example.com')).toBe(false);
+  });
+
+  it('treats RegExp metacharacters in the pattern literally', () => {
+    const dotted = new Setting('1', 'Test', 'https://example.com', [], '');
+    expect(dotted.isUrlMatched('https://example.com')).toBe(true);
+    expect(dotted.isUrlMatched('https://exampleXcom')).toBe(false);
+
+    const metachars = new Setting(
+      '1',
+      'Test',
+      'https://example.com/a+b?x=(1)|[2]$^\\',
+      [],
+      '',
+    );
+    expect(
+      metachars.isUrlMatched('https://example.com/a+b?x=(1)|[2]$^\\'),
+    ).toBe(true);
+    // As a RegExp this pattern would also match e.g. "ab?x=1..." —
+    // literally it must not.
+    expect(metachars.isUrlMatched('https://example.com/ab?x=1')).toBe(
+      false,
+    );
+  });
+
+  it('does not backtrack exponentially on patterns with many wildcards', () => {
+    // The shape that made the old RegExp implementation hang: many
+    // '*' segments against a long URL that cannot match.
+    const stars = new Setting(
+      '1',
+      'Test',
+      `${'*'.repeat(30)}a${'*'.repeat(30)}`,
+      [],
+      '',
+    );
+    expect(stars.isUrlMatched(`https://zzz.zzz/${'b'.repeat(500)}`))
+      .toBe(false);
+    expect(stars.isUrlMatched('https://example.com/a')).toBe(true);
+
+    const interleaved = new Setting(
+      '1',
+      'Test',
+      `a${'*a'.repeat(25)}b`,
+      [],
+      '',
+    );
+    expect(interleaved.isUrlMatched('a'.repeat(200))).toBe(false);
+    expect(interleaved.isUrlMatched(`${'a'.repeat(26)}b`)).toBe(true);
   });
 });
