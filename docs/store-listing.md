@@ -70,19 +70,23 @@ you can try it immediately.
 - Data usage: PickCopy does not collect or transmit any user data. All
   settings are stored locally (chrome.storage.local). For the form:
   - "Do you collect user data?" → No data is collected, sold, or
-    transferred. Page content is read locally, only at the user's click,
-    solely to place it on the user's own clipboard.
+    transferred. Page content is read locally while the popup is open
+    (to show a live preview of the copy result) and when the user
+    clicks Copy, solely to place it on the user's own clipboard.
 - Permission justifications:
   - storage: Persist the user's copy rules and last-selected rule per site
     in local storage.
   - activeTab: Identify the current tab's URL to select the matching rule
-    and to communicate with the page when the user clicks Copy.
+    and to communicate with the page when the popup is open or the user
+    clicks Copy.
+  - scripting: Inject the bundled content script into the current tab on
+    demand — when the popup opens or the element picker starts — so it
+    can read the elements the user's rules match.
   - clipboardWrite: Write the formatted result to the clipboard.
-  - Host permission (<all_urls> via content_scripts): Rules are defined by
-    the user for arbitrary sites, so the content script must run on any
-    page the user copies from. It reads only the elements matching the
-    user's own selectors, only when the user clicks Copy or uses the
-    element picker.
+  - Host permission: None requested. There is no content_scripts entry;
+    the content script runs only in the active tab, only after the
+    user opens the extension there, via activeTab + scripting. It
+    reads only the elements matching the user's own selectors.
 - Remote code: None. All JavaScript is bundled in the package.
 - Privacy policy URL: https://github.com/block-cube-lib/pickcopy/blob/main/docs/privacy-policy.md
   (owner decision 2026-11-11: host it as a page in the GitHub repository)

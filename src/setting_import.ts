@@ -14,6 +14,7 @@ const PRESET_SETTING_IDS: ReadonlySet<string> = new Set([
   'defaultSetting',
   'titleAndURLSetting',
   'markdownSetting',
+  'titleOnlySetting',
 ]);
 
 // Storage keys that may appear in an exported/backup JSON object but

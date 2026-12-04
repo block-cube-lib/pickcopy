@@ -90,6 +90,47 @@ describe('loadStorageData normalization', () => {
     expect(data.settings).toEqual([]);
     expect(data.lastSelectedSettingIdDict).toEqual({ ok: 'abc' });
   });
+
+  it('drops settings entries that are not records', async () => {
+    localStore.settings = [null, 42, 'a-string', ['an-array'], aSetting];
+
+    const data = await loadStorageData();
+    expect(data.settings).toEqual([aSetting]);
+  });
+
+  it('drops settings entries with missing or mistyped fields', async () => {
+    const missingFormat = {
+      id: 'x',
+      name: 'X',
+      urlPattern: '*',
+      selectors: [],
+    };
+    const numericId = { ...aSetting, id: 42 };
+    const selectorsNotArray = { ...aSetting, id: 'y', selectors: '#a' };
+    const selectorNotString = {
+      ...aSetting,
+      id: 'z',
+      selectors: ['#a', 42],
+    };
+    localStore.settings = [
+      missingFormat,
+      numericId,
+      selectorsNotArray,
+      selectorNotString,
+      aSetting,
+    ];
+
+    const data = await loadStorageData();
+    expect(data.settings).toEqual([aSetting]);
+  });
+
+  it('keeps valid entries with their extra fields intact', async () => {
+    const withExtra = { ...aSetting, futureField: { nested: true } };
+    localStore.settings = [withExtra];
+
+    const data = await loadStorageData();
+    expect(data.settings).toEqual([withExtra]);
+  });
 });
 
 describe('saveStorageData key scoping', () => {

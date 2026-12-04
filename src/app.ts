@@ -38,8 +38,20 @@ const MarkdownSetting = new Setting(
   [],
   '[{Title}]({URL})',
 );
+const TitleOnlySetting = new Setting(
+  'titleOnlySetting',
+  'Title only',
+  '*',
+  [],
+  '{Title}',
+);
 
-const PresetSettings = [DefaultSetting, TitleAndURLSetting, MarkdownSetting];
+const PresetSettings = [
+  DefaultSetting,
+  TitleAndURLSetting,
+  MarkdownSetting,
+  TitleOnlySetting,
+];
 
 const isDebug = false;
 const debugLog = (_message: string) => {
@@ -52,6 +64,34 @@ const debugLog = (_message: string) => {
 
 const isPresetSetting = (id: string): boolean =>
   PresetSettings.some((setting) => setting.id === id);
+
+// Which setting the popup opens with. Priority: the setting last
+// used on this domain (when it still exists), then the first custom
+// setting whose URL pattern matches the current URL, then Default.
+// A remembered ID whose setting has been deleted falls through to
+// the pattern match instead of landing on whatever custom setting
+// happens to be first in the list.
+function chooseInitialSettingId(
+  settings: Setting[],
+  url: string,
+  lastSelectedId: string | null,
+): string {
+  if (
+    lastSelectedId !== null &&
+    settings.some((setting) => setting.id === lastSelectedId)
+  ) {
+    return lastSelectedId;
+  }
+  if (url !== '') {
+    const patternMatch = settings.find((setting) =>
+      !isPresetSetting(setting.id) && setting.isUrlMatched(url)
+    );
+    if (patternMatch) {
+      return patternMatch.id;
+    }
+  }
+  return DefaultSetting.id;
+}
 
 class View {
   readonly customSettingView: HTMLElement;
@@ -205,11 +245,7 @@ class Model {
       new Setting(s.id, s.name, s.urlPattern, s.selectors, s.format)
     );
 
-    this.settings.unshift(
-      DefaultSetting,
-      TitleAndURLSetting,
-      MarkdownSetting,
-    );
+    this.settings.unshift(...PresetSettings);
     this.currentSetting =
       this.settings.find((setting) => !isPresetSetting(setting.id)) ??
         DefaultSetting;
@@ -372,17 +408,14 @@ class App {
       .loadLastSelectedSettingIdFromChromeStorage(this.model.currentUrl);
     if (pickedSettingId) {
       this.model.selectSetting(pickedSettingId);
-    } else if (lastSelectedId) {
-      // Check if the found setting exists.
-      const foundSetting = this.model.settings.find((s) =>
-        s.id === lastSelectedId
-      );
-      if (foundSetting) {
-        this.model.selectSetting(lastSelectedId);
-      }
     } else {
-      // If no setting is associated with the domain, select DefaultSetting.
-      this.model.selectSetting(DefaultSetting.id);
+      this.model.selectSetting(
+        chooseInitialSettingId(
+          this.model.settings,
+          this.model.currentUrl,
+          lastSelectedId,
+        ),
+      );
     }
 
     this.view.updatePreviewButton.addEventListener(
@@ -564,8 +597,11 @@ class App {
 
   // Apply selectors the element picker confirmed while the popup was
   // closed. Returns the setting ID to select, or null when there was
-  // nothing applicable. Pending state is always cleared; picks whose
-  // target setting no longer exists are discarded.
+  // nothing applicable. Pending state is cleared once the picks have
+  // been applied and saved (picks whose target setting no longer
+  // exists are discarded). When saving fails, the pending state is
+  // kept so the next popup session retries instead of losing the
+  // picked selectors permanently.
   async applyPendingPickedSelectors(): Promise<string | null> {
     const picked = await loadPendingPickedSelectors();
     if (picked.length === 0) {
@@ -604,6 +640,9 @@ class App {
         });
       } catch (error) {
         console.error(`Failed to save picked selector: ${error}`);
+        // Do not clear the pending state: the picks were never
+        // persisted, so clearing would discard them permanently.
+        return appliedSettingId;
       }
     }
     await clearPendingPickState();
@@ -695,6 +734,13 @@ class App {
       alert('Failed to save the setting.');
       return;
     }
+    // Remember the saved setting as this domain's last selection, so
+    // a newly created setting is what the popup opens with next time
+    // on this site instead of falling back to Default.
+    await this.model.saveLastSelectedSettingIdToChromeStorage(
+      this.model.currentUrl,
+      this.model.currentSetting.id,
+    );
     this.view.setOptionText(
       this.model.currentSetting.id,
       this.model.currentSetting.name,
@@ -732,9 +778,9 @@ class App {
   }
 
   // Fallback for the current URL, used when the content script does
-  // not answer (e.g. a tab that was open before an extension update,
-  // so no content script was injected into it). The activeTab
-  // permission makes the active tab's URL available here.
+  // not answer (e.g. a page where on-demand injection is not
+  // allowed). The activeTab permission makes the active tab's URL
+  // available here.
   async getActiveTabUrl(): Promise<string> {
     try {
       const tabs = await chrome.tabs.query({
@@ -764,6 +810,26 @@ class App {
       return null;
     }
 
+    const response = await this.trySendMessageToTab<T>(tabId, request);
+    if (response !== null) {
+      return response;
+    }
+    // The content script is injected on demand (chrome.scripting,
+    // backed by the activeTab grant), not via the manifest, so it is
+    // normally not running yet: inject it and retry once. On pages
+    // where injection is not allowed (chrome:// pages, the Web
+    // Store, ...) this fails too, and the caller keeps the existing
+    // "not available on this page" handling.
+    if (await this.ensureContentScript(tabId)) {
+      return this.trySendMessageToTab<T>(tabId, request);
+    }
+    return null;
+  }
+
+  private async trySendMessageToTab<T>(
+    tabId: number,
+    request: MessageRequest,
+  ): Promise<MessageResponse<T> | null> {
     try {
       const response: MessageResponse<T> = await chrome.tabs.sendMessage(
         tabId,
@@ -779,6 +845,22 @@ class App {
       return null;
     }
   }
+
+  // Injects the bundled content script into the tab. The script
+  // itself guards against registering its listener twice, so calling
+  // this when it is already running is harmless.
+  private async ensureContentScript(tabId: number): Promise<boolean> {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['content.js'],
+      });
+      return true;
+    } catch (error) {
+      console.error(`Failed to inject the content script: ${error}`);
+      return false;
+    }
+  }
 }
 
-export { App };
+export { App, chooseInitialSettingId, PresetSettings };

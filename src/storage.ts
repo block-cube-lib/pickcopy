@@ -39,13 +39,38 @@ const DATA_KEYS = ['settings', 'lastSelectedSettingIdDict'] as const;
 const isRecord = (value: unknown): value is { [key: string]: unknown } =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+// A stored setting is usable only when every field the UI relies on
+// has the right shape. One corrupt entry must not take the whole UI
+// down (selectors.join(), format.replace(), ...), so malformed
+// entries are dropped at this storage boundary. Extra unknown fields
+// are kept: they round-trip through saves and exports untouched.
+function sanitizeStoredSetting(value: unknown): StoredSetting | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { id, name, urlPattern, selectors, format } = value;
+  if (
+    typeof id !== 'string' ||
+    typeof name !== 'string' ||
+    typeof urlPattern !== 'string' ||
+    typeof format !== 'string' ||
+    !Array.isArray(selectors) ||
+    !selectors.every((selector) => typeof selector === 'string')
+  ) {
+    return null;
+  }
+  return value as StoredSetting;
+}
+
 // Coerce arbitrary stored data into the normalized shape, guaranteeing
 // settings: [] and lastSelectedSettingIdDict: {} when data is missing
 // or malformed.
 function normalizeStoredData(raw: unknown): StoredData {
   const record = isRecord(raw) ? raw : {};
   const settings = Array.isArray(record.settings)
-    ? (record.settings as StoredSetting[])
+    ? record.settings
+      .map(sanitizeStoredSetting)
+      .filter((setting): setting is StoredSetting => setting !== null)
     : [];
   const dict: { [key: string]: string } = {};
   if (isRecord(record.lastSelectedSettingIdDict)) {

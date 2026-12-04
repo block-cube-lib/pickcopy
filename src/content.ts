@@ -7,50 +7,97 @@ import {
   removePendingPick,
 } from './storage.ts';
 
-// Every branch responds synchronously, so the listener does not need
-// to return true (which would only be required to keep the message
-// channel open for an asynchronous sendResponse call).
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  try {
-    const messageType = message.messageType;
-    switch (messageType) {
-      case MessageType.GetText: {
-        const text = getText(message.setting);
-        const response = MessageResponse.createSuccess(text);
-        sendResponse(response);
-        break;
-      }
-      case MessageType.GetUrl: {
-        const response = MessageResponse.createSuccess(window.location.href);
-        sendResponse(response);
-        break;
-      }
-      case MessageType.StartPick: {
-        startPickMode(message.settingId as string);
-        const response = MessageResponse.createSuccess(null);
-        sendResponse(response);
-        break;
-      }
-      default: {
-        const response = MessageResponse.createError('Invalid message');
-        sendResponse(response);
-      }
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    const errorMessage = `Error processing message: ${detail}`;
-    console.error(errorMessage);
-    const response = MessageResponse.createError(errorMessage);
-    sendResponse(response);
-  }
-});
+// This script is injected on demand (chrome.scripting, driven by the
+// activeTab grant) rather than via the manifest, so it can be
+// delivered more than once into the same page. The guard keeps the
+// message listener single: a second registration would make every
+// request handled (and answered) twice.
+const contentScriptWindow = window as unknown as {
+  __pickCopyContentScript?: boolean;
+};
 
-// A trailing "@name" at the very end of a selector means "read this
-// attribute" (e.g. 'a@href'). Matching only a trailing identifier
-// keeps '@' characters that legitimately appear inside a selector
-// (e.g. in an attribute value like [data-user="@me"]) from being
-// treated as the attribute separator.
-const ATTRIBUTE_SUFFIX = /@([a-zA-Z_][\w:-]*)$/;
+if (!contentScriptWindow.__pickCopyContentScript) {
+  contentScriptWindow.__pickCopyContentScript = true;
+
+  // Every branch responds synchronously, so the listener does not
+  // need to return true (which would only be required to keep the
+  // message channel open for an asynchronous sendResponse call).
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    try {
+      const messageType = message.messageType;
+      switch (messageType) {
+        case MessageType.GetText: {
+          const text = getText(message.setting);
+          const response = MessageResponse.createSuccess(text);
+          sendResponse(response);
+          break;
+        }
+        case MessageType.GetUrl: {
+          const response = MessageResponse.createSuccess(
+            window.location.href,
+          );
+          sendResponse(response);
+          break;
+        }
+        case MessageType.StartPick: {
+          startPickMode(message.settingId as string);
+          const response = MessageResponse.createSuccess(null);
+          sendResponse(response);
+          break;
+        }
+        default: {
+          const response = MessageResponse.createError('Invalid message');
+          sendResponse(response);
+        }
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const errorMessage = `Error processing message: ${detail}`;
+      console.error(errorMessage);
+      const response = MessageResponse.createError(errorMessage);
+      sendResponse(response);
+    }
+  });
+}
+
+// A trailing "@name" means "read this attribute" (e.g. 'a@href').
+// Trailing whitespace after the name is allowed ('a@href ' still reads
+// the attribute). The '@' only counts as the separator when it is not
+// itself escaped: generateSelector escapes '@' characters that are
+// part of the selector (a class generated from a CSS '@container'
+// rule becomes '.\@container'), and those must not be mistaken for
+// the separator — the value selector would lose its escape and match
+// nothing.
+const ATTRIBUTE_SUFFIX = /@([a-zA-Z_][\w:-]*)\s*$/;
+
+// Split 'selector@attribute' into its two parts, or return null when
+// the selector has no (unescaped) attribute suffix.
+function splitAttributeSuffix(
+  selector: string,
+): { valueSelector: string; attribute: string } | null {
+  const match = selector.match(ATTRIBUTE_SUFFIX);
+  if (!match || match.index === undefined) {
+    return null;
+  }
+  // An odd run of backslashes directly before the '@' means the '@'
+  // is escaped; an even run leaves it a real separator.
+  let backslashes = 0;
+  for (
+    let i = match.index - 1;
+    i >= 0 && selector[i] === '\\';
+    i--
+  ) {
+    backslashes++;
+  }
+  if (backslashes % 2 === 1) {
+    return null;
+  }
+  const valueSelector = selector.slice(0, match.index).trimEnd();
+  if (valueSelector === '') {
+    return null;
+  }
+  return { valueSelector, attribute: match[1] };
+}
 
 function extractValue(selector: string): string {
   // One bad selector must not break the whole copy: treat it as empty.
@@ -59,10 +106,9 @@ function extractValue(selector: string): string {
       return '';
     }
 
-    const attributeMatch = selector.match(ATTRIBUTE_SUFFIX);
-    if (attributeMatch) {
-      const valueSelector = selector.slice(0, attributeMatch.index);
-      const attribute = attributeMatch[1];
+    const attributeSuffix = splitAttributeSuffix(selector);
+    if (attributeSuffix) {
+      const { valueSelector, attribute } = attributeSuffix;
       const element = document.querySelector(valueSelector);
       if (element === null || element === undefined) {
         return '';
@@ -310,3 +356,7 @@ function startPickMode(settingId: string) {
     document.addEventListener(type, handler, true);
   }
 }
+
+// Exported for tests; the content script itself only uses these via
+// the message listener above.
+export { extractValue, getText };
