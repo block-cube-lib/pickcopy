@@ -56,6 +56,7 @@ describe('normalizeImportedSetting', () => {
         'defaultSetting',
         'titleAndURLSetting',
         'markdownSetting',
+        'titleOnlySetting',
       ]
     ) {
       const setting = normalizeImportedSetting({ id: presetId });

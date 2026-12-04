@@ -2,10 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   addPendingPickedSelector,
   clearPendingPickState,
+  loadPendingPickedEntries,
   loadPendingPickedSelectors,
   loadPendingPick,
   loadStorageData,
   removePendingPick,
+  removePendingPickedEntries,
   savePendingPick,
   saveStorageData,
 } from './storage.ts';
@@ -170,6 +172,24 @@ describe('saveStorageData key scoping', () => {
     expect(localStore.settings).toEqual([aSetting]);
   });
 
+  it('never lets a non-record dict value erase the stored dict', async () => {
+    localStore.lastSelectedSettingIdDict = { 'example.com': 'abc' };
+    // Same caller-bug guard as for settings: { dict: undefined }
+    // must not turn into a write of {} that wipes every remembered
+    // per-domain choice.
+    await saveStorageData({ lastSelectedSettingIdDict: undefined });
+    expect(localArea.set).not.toHaveBeenCalled();
+    expect(localStore.lastSelectedSettingIdDict).toEqual({
+      'example.com': 'abc',
+    });
+
+    await saveStorageData({ lastSelectedSettingIdDict: 'not-a-record' });
+    expect(localArea.set).not.toHaveBeenCalled();
+    expect(localStore.lastSelectedSettingIdDict).toEqual({
+      'example.com': 'abc',
+    });
+  });
+
   it('propagates storage write failures to the caller', async () => {
     localArea.set.mockRejectedValueOnce(
       new Error('QUOTA_BYTES quota exceeded'),
@@ -243,5 +263,68 @@ describe('pending pick helpers', () => {
       { settingId: 'abc', selector: '#a' },
       { settingId: 'abc', selector: '#b' },
     ]);
+  });
+
+  it('stores each pick under its own key, so a concurrent pick is never overwritten', async () => {
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#a' });
+    // Another context (a second tab) stores its pick directly under
+    // its own key, the way a content script would; its key carries
+    // an earlier timestamp, so it sorts first in the merged list.
+    localStore['pendingPickedSelector:0000000000001:000000:other-tab'] = {
+      settingId: 'abc',
+      selector: '#theirs',
+    };
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#b' });
+
+    const pickedKeys = Object.keys(localStore).filter((key) =>
+      key.startsWith('pendingPickedSelector:')
+    );
+    expect(pickedKeys).toHaveLength(3);
+    expect(await loadPendingPickedSelectors()).toEqual([
+      { settingId: 'abc', selector: '#theirs' },
+      { settingId: 'abc', selector: '#a' },
+      { settingId: 'abc', selector: '#b' },
+    ]);
+  });
+
+  it('removePendingPickedEntries removes only the entries it is given', async () => {
+    localStore.pendingPickedSelectors = [
+      { settingId: 'abc', selector: '#legacy' },
+    ];
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#a' });
+
+    const loaded = await loadPendingPickedEntries();
+    expect(loaded).toHaveLength(2);
+
+    // A pick confirmed (in another tab) after the load: it must
+    // survive the removal of the loaded entries.
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#late' });
+
+    await removePendingPickedEntries(loaded);
+
+    expect(await loadPendingPickedSelectors()).toEqual([
+      { settingId: 'abc', selector: '#late' },
+    ]);
+    // The legacy entry was removed by rewriting the legacy array,
+    // which is now empty and therefore deleted.
+    expect(localStore.pendingPickedSelectors).toBeUndefined();
+  });
+
+  it('clearPendingPickState removes per-pick keys as well', async () => {
+    await savePendingPick({ settingId: 'abc' });
+    await addPendingPickedSelector({ settingId: 'abc', selector: '#a' });
+    localStore.pendingPickedSelectors = [
+      { settingId: 'abc', selector: '#legacy' },
+    ];
+
+    await clearPendingPickState();
+
+    expect(await loadPendingPick()).toBeNull();
+    expect(await loadPendingPickedSelectors()).toEqual([]);
+    expect(
+      Object.keys(localStore).filter((key) =>
+        key.startsWith('pendingPickedSelector:')
+      ),
+    ).toEqual([]);
   });
 });

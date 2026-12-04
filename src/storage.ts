@@ -110,11 +110,12 @@ async function saveStorageData(data: object): Promise<void> {
     }
   }
   if ('lastSelectedSettingIdDict' in record) {
-    toWrite.lastSelectedSettingIdDict = isRecord(
-        record.lastSelectedSettingIdDict,
-      )
-      ? record.lastSelectedSettingIdDict
-      : {};
+    // Same guard as `settings` above: a non-record value is a caller
+    // bug, and writing {} would silently erase every remembered
+    // per-domain choice. The key is simply left out of the write.
+    if (isRecord(record.lastSelectedSettingIdDict)) {
+      toWrite.lastSelectedSettingIdDict = record.lastSelectedSettingIdDict;
+    }
   }
   if (Object.keys(toWrite).length > 0) {
     await chrome.storage.local.set(toWrite);
@@ -124,9 +125,11 @@ async function saveStorageData(data: object): Promise<void> {
 // === Element-picker hand-off via chrome.storage.local ===
 //
 // The popup stores `pendingPick` before closing, the content script
-// appends confirmed picks to `pendingPickedSelectors`, and the next
-// popup session applies and clears both keys. These keys are managed
-// only through the helpers below, never via load/saveStorageData.
+// stores each confirmed pick under its own key (see
+// PENDING_PICKED_PREFIX below), and the next popup session applies
+// the picks and removes the entries it processed. These keys are
+// managed only through the helpers below, never via
+// load/saveStorageData.
 
 type PendingPick = {
   settingId: string;
@@ -137,7 +140,36 @@ type PendingPickedSelector = {
   selector: string;
 };
 
+// One stored pick, together with where it lives: `key` is the
+// per-pick storage key, or null for entries still in the legacy
+// single-array key (PENDING_KEYS), which are removed by rewriting
+// that array instead of by key.
+type PendingPickedEntry = {
+  key: string | null;
+  entry: PendingPickedSelector;
+};
+
 const PENDING_KEYS = ['pendingPick', 'pendingPickedSelectors'] as const;
+
+// Each confirmed pick is stored under its own key with this prefix.
+// The previous design kept all picks in one array under the single
+// `pendingPickedSelectors` key, so every append was a
+// read-modify-write of the whole list and clearPendingPickState()
+// deleted the whole key: two tabs picking at the same time, or a
+// pick racing the popup applying earlier ones, could silently drop
+// picks. One key per pick makes appends independent writes that
+// cannot clobber each other, and lets the popup remove exactly the
+// entries it applied. Entries stored by the previous design in the
+// legacy array are still read (and removed) alongside, so an
+// upgrade mid-pick-session loses nothing.
+const PENDING_PICKED_PREFIX = 'pendingPickedSelector:';
+
+const isPendingPickedSelector = (
+  value: unknown,
+): value is PendingPickedSelector =>
+  isRecord(value) &&
+  typeof value.settingId === 'string' &&
+  typeof value.selector === 'string';
 
 async function loadPendingPick(): Promise<PendingPick | null> {
   const data = await chrome.storage.local.get('pendingPick');
@@ -153,62 +185,146 @@ async function removePendingPick(): Promise<void> {
   await chrome.storage.local.remove('pendingPick');
 }
 
+// All stored picks — legacy-array entries first (they predate the
+// per-key ones), then per-key entries in key order — so the merged
+// list stays in the order the picks were made.
+async function loadPendingPickedEntries(): Promise<PendingPickedEntry[]> {
+  const all = await chrome.storage.local.get(null);
+  const entries: PendingPickedEntry[] = [];
+  const legacy = all.pendingPickedSelectors;
+  if (Array.isArray(legacy)) {
+    for (const entry of legacy) {
+      if (isPendingPickedSelector(entry)) {
+        entries.push({ key: null, entry });
+      }
+    }
+  }
+  const keys = Object.keys(all)
+    .filter((key) => key.startsWith(PENDING_PICKED_PREFIX))
+    .sort();
+  for (const key of keys) {
+    const entry = all[key];
+    if (isPendingPickedSelector(entry)) {
+      entries.push({ key, entry });
+    }
+  }
+  return entries;
+}
+
 async function loadPendingPickedSelectors(): Promise<
   PendingPickedSelector[]
 > {
-  const data = await chrome.storage.local.get('pendingPickedSelectors');
-  const picked = data.pendingPickedSelectors;
-  if (!Array.isArray(picked)) {
-    return [];
-  }
-  return picked.filter(
-    (entry): entry is PendingPickedSelector =>
-      isRecord(entry) &&
-      typeof entry.settingId === 'string' &&
-      typeof entry.selector === 'string',
-  );
+  const entries = await loadPendingPickedEntries();
+  return entries.map(({ entry }) => entry);
 }
 
 async function addPendingPickedSelector(
   entry: PendingPickedSelector,
 ): Promise<void> {
-  // Re-read the list immediately before writing and merge into it:
-  // chrome.storage has no compare-and-swap, so writing back a list
-  // loaded earlier could drop picks another context appended in the
-  // meantime. Entries are de-duplicated by (settingId, selector) so
-  // a repeated pick of the same element does not pile up.
-  const picked = await loadPendingPickedSelectors();
-  const seen = new Set<string>();
-  const merged: PendingPickedSelector[] = [];
-  for (const existing of [...picked, entry]) {
-    const key = `${existing.settingId}\n${existing.selector}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(existing);
-    }
+  // Best-effort de-duplication: picking the same element twice for
+  // the same setting stores it once. The check reads first, so a
+  // race could still store a duplicate — harmless, because applying
+  // the picks de-duplicates against the setting's selector list and
+  // removes every entry it processed. The write itself is a single
+  // new key, so it can never overwrite another context's pick.
+  const existing = await loadPendingPickedEntries();
+  if (
+    existing.some(
+      (e) =>
+        e.entry.settingId === entry.settingId &&
+        e.entry.selector === entry.selector,
+    )
+  ) {
+    return;
   }
-  await chrome.storage.local.set({ pendingPickedSelectors: merged });
+  const key = `${PENDING_PICKED_PREFIX}${nextPendingPickedKeySuffix()}`;
+  await chrome.storage.local.set({
+    [key]: { settingId: entry.settingId, selector: entry.selector },
+  });
 }
 
-// Removes both pending keys (after the popup applied the picks, or when
-// a pick session is discarded).
+// Suffix for a per-pick key: a timestamp, a process-local sequence
+// number and a UUID. Sorting keys ascending therefore yields the
+// picks in the order they were made (the sequence number orders
+// picks made within the same millisecond by one context; the UUID
+// only has to break cross-context same-millisecond ties, where the
+// relative order of two simultaneous picks does not matter).
+let pendingPickedCounter = 0;
+function nextPendingPickedKeySuffix(): string {
+  const timestamp = String(Date.now()).padStart(13, '0');
+  const sequence = String(pendingPickedCounter++).padStart(6, '0');
+  return `${timestamp}:${sequence}:${crypto.randomUUID()}`;
+}
+
+// Removes exactly the given entries (the ones the popup applied or
+// discarded). Entries stored after they were loaded — e.g. a pick
+// confirmed in another tab meanwhile — are left untouched.
+async function removePendingPickedEntries(
+  entries: PendingPickedEntry[],
+): Promise<void> {
+  const keys = entries
+    .map((e) => e.key)
+    .filter((key): key is string => key !== null);
+  if (keys.length > 0) {
+    await chrome.storage.local.remove(keys);
+  }
+  const legacyRemoved = entries.filter((e) => e.key === null);
+  if (legacyRemoved.length > 0) {
+    // Legacy entries live in the single array: rewrite it without
+    // the removed ones (one occurrence per removed entry). Nothing
+    // writes the legacy array anymore, so this cannot race appends.
+    const data = await chrome.storage.local.get('pendingPickedSelectors');
+    const legacy = data.pendingPickedSelectors;
+    if (Array.isArray(legacy)) {
+      const remaining = [...legacy];
+      for (const removed of legacyRemoved) {
+        const index = remaining.findIndex(
+          (entry) =>
+            isPendingPickedSelector(entry) &&
+            entry.settingId === removed.entry.settingId &&
+            entry.selector === removed.entry.selector,
+        );
+        if (index !== -1) {
+          remaining.splice(index, 1);
+        }
+      }
+      if (remaining.length === 0) {
+        await chrome.storage.local.remove('pendingPickedSelectors');
+      } else {
+        await chrome.storage.local.set({
+          pendingPickedSelectors: remaining,
+        });
+      }
+    }
+  }
+}
+
+// Removes all pending state: the pending pick, the legacy picks
+// array and every per-pick key.
 async function clearPendingPickState(): Promise<void> {
-  await chrome.storage.local.remove([...PENDING_KEYS]);
+  const all = await chrome.storage.local.get(null);
+  const pickedKeys = Object.keys(all).filter((key) =>
+    key.startsWith(PENDING_PICKED_PREFIX)
+  );
+  await chrome.storage.local.remove([...PENDING_KEYS, ...pickedKeys]);
 }
 
 export {
   addPendingPickedSelector,
   clearPendingPickState,
+  loadPendingPickedEntries,
   loadPendingPick,
   loadPendingPickedSelectors,
   loadStorageData,
   normalizeStoredData,
   removePendingPick,
+  removePendingPickedEntries,
   savePendingPick,
   saveStorageData,
 };
 export type {
   PendingPick,
+  PendingPickedEntry,
   PendingPickedSelector,
   StoredData,
   StoredSetting,

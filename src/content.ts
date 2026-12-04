@@ -432,12 +432,22 @@ function startPickMode(settingId: string) {
     { type: 'touchend', handler: onTouchEnd, options: captureNoPassive },
     { type: 'touchcancel', handler: onPress, options: captureNoPassive },
     { type: 'keydown', handler: onKeyDown, options: capture },
+    // keyup/keypress are swallowed too: a key released (or repeated)
+    // while picking must not reach the page either — e.g. the keyup
+    // of a key pressed just before Escape cancels would otherwise
+    // leak to page handlers.
+    { type: 'keyup', handler: onPress, options: capture },
+    { type: 'keypress', handler: onPress, options: capture },
   ];
 
   pickerState = state;
   // Registered on window (not document) in the capture phase, so the
-  // swallowing runs before any capture listener the page itself put
-  // on window and the event never reaches the page's handlers.
+  // swallowing runs before the event descends to document-level and
+  // bubble-phase page handlers. It cannot pre-empt capture listeners
+  // the page itself registered on window earlier: this script is
+  // injected on demand, so listeners the page registered at load
+  // time came first, and same-target capture listeners run in
+  // registration order.
   for (const { type, handler, options } of state.listeners) {
     window.addEventListener(type, handler, options);
   }

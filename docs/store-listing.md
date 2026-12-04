@@ -36,8 +36,8 @@ Features
   between browsers
 - Everything stays on your device: no account, no server, no tracking
 
-Three presets (page title + URL, Markdown link, title only) are included so
-you can try it immediately.
+Four presets (title and URL on separate lines, title + URL, Markdown link,
+title only) are included so you can try it immediately.
 
 ## Description (JA)
 
@@ -60,8 +60,8 @@ you can try it immediately.
 - 設定の書き出し・取り込み（JSON）— チームへの配布やブラウザ間の引っ越しに
 - すべてデバイス内で完結：アカウント不要、サーバーなし、トラッキングなし
 
-すぐに試せるプリセット（タイトル+URL、Markdownリンク、タイトルのみ）
-を3つ同梱しています。
+すぐに試せるプリセット（タイトルとURLを別行、タイトル+URL、
+Markdownリンク、タイトルのみ）を4つ同梱しています。
 
 ## Privacy practices form (answers)
 

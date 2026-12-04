@@ -7,11 +7,11 @@ import {
   StartPickRequest,
 } from './message.ts';
 import {
-  clearPendingPickState,
-  loadPendingPickedSelectors,
+  loadPendingPickedEntries,
   loadPendingPick,
   loadStorageData,
   removePendingPick,
+  removePendingPickedEntries,
   savePendingPick,
   saveStorageData,
 } from './storage.ts';
@@ -402,6 +402,13 @@ class Model {
 
     // Write back only the settings list.
     await saveStorageData({ settings: storageCache.settings });
+
+    // Keep the model's own cache in sync with what was just read and
+    // written: without this, a setting saved here (e.g. one created
+    // with the + button) is still missing from this.storageCache, and
+    // code consulting the cache (the URL pattern filter's
+    // saved-or-preset check) would treat it as unsaved.
+    this.storageCache = storageCache;
   }
 }
 
@@ -570,7 +577,10 @@ class App {
       },
     );
 
-    this.onSelectedSettingChanged(this.model.currentSetting.id);
+    // The initial selection is applied without recording it (see
+    // applySelectedSetting): opening the popup must not pin its
+    // automatic choice as this domain's last-selected setting.
+    this.applySelectedSetting(this.model.currentSetting.id, false);
 
     debugLog('App initialized');
   }
@@ -637,6 +647,20 @@ class App {
   }
 
   async onSelectedSettingChanged(id: string) {
+    await this.applySelectedSetting(id, true);
+  }
+
+  // Applies a selection to the model, the form and the preview.
+  // Only an explicit user change (recordSelection = true, i.e. the
+  // <select> 'change' event, or saving the setting) records the
+  // choice in the per-domain last-selected dict. The initial
+  // selection at popup startup must NOT be recorded: it is an
+  // automatic choice (a URL pattern match or Default), and pinning
+  // it would make chooseInitialSettingId prefer that remembered ID
+  // on every later visit, so pattern-based auto-selection would
+  // never get a chance again on any domain the popup was opened on
+  // once — even after the user creates a more specific rule.
+  private async applySelectedSetting(id: string, recordSelection: boolean) {
     this.model.selectSetting(id);
     debugLog(
       `Selected setting: ${id} -> ${
@@ -645,10 +669,12 @@ class App {
     );
     this.view.updateSettingValue(this.model.currentSetting);
     await this.updatePreview();
-    await this.model.saveLastSelectedSettingIdToChromeStorage(
-      this.model.currentUrl,
-      id,
-    );
+    if (recordSelection) {
+      await this.model.saveLastSelectedSettingIdToChromeStorage(
+        this.model.currentUrl,
+        id,
+      );
+    }
   }
 
   // Apply selectors the element picker confirmed while the popup was
@@ -659,8 +685,8 @@ class App {
   // kept so the next popup session retries instead of losing the
   // picked selectors permanently.
   async applyPendingPickedSelectors(): Promise<string | null> {
-    const picked = await loadPendingPickedSelectors();
-    if (picked.length === 0) {
+    const entries = await loadPendingPickedEntries();
+    if (entries.length === 0) {
       if ((await loadPendingPick()) !== null) {
         // A pick was started but never confirmed (e.g. browser closed).
         await removePendingPick();
@@ -669,7 +695,7 @@ class App {
     }
 
     let appliedSettingId: string | null = null;
-    for (const entry of picked) {
+    for (const { entry } of entries) {
       const setting = this.model.settings.find((s) =>
         s.id === entry.settingId && !isPresetSetting(s.id)
       );
@@ -691,7 +717,7 @@ class App {
         // are merged into the fresh settings; picks whose target was
         // deleted meanwhile are discarded with it.
         const fresh = await loadStorageData();
-        for (const entry of picked) {
+        for (const { entry } of entries) {
           const stored = fresh.settings.find((s) => s.id === entry.settingId);
           if (stored && !stored.selectors.includes(entry.selector)) {
             stored.selectors.push(entry.selector);
@@ -707,7 +733,12 @@ class App {
         return appliedSettingId;
       }
     }
-    await clearPendingPickState();
+    // Remove exactly the entries processed above (applied or
+    // discarded): picks confirmed in another tab after they were
+    // loaded live under their own keys and survive for the next
+    // popup session.
+    await removePendingPickedEntries(entries);
+    await removePendingPick();
     return appliedSettingId;
   }
 
@@ -741,7 +772,18 @@ class App {
     const pendingPick: PendingPick = {
       settingId: this.model.currentSetting.id,
     };
-    await savePendingPick(pendingPick);
+    try {
+      await savePendingPick(pendingPick);
+    } catch (error) {
+      // Same rollback as a failed send below: without the pending
+      // pick stored, a confirmed pick would have nowhere to go, and
+      // the empty setting created for a preset must not be left
+      // behind either.
+      console.error(`Failed to save the pending pick: ${error}`);
+      await this.rollbackPickCreation(createdSetting, previousSetting);
+      this.view.showErrorMessage('Failed to save the setting.');
+      return;
+    }
 
     const response = await this.sendMessageToTab<null>(
       new StartPickRequest(this.model.currentSetting.id),
@@ -916,7 +958,7 @@ class App {
       return null;
     }
 
-    const response = await this.trySendMessageToTab<T>(tabId, request);
+    const response = await this.trySendMessageToTab<T>(tabId, request, true);
     if (response !== null) {
       return response;
     }
@@ -935,6 +977,7 @@ class App {
   private async trySendMessageToTab<T>(
     tabId: number,
     request: MessageRequest,
+    quietProbe = false,
   ): Promise<MessageResponse<T> | null> {
     try {
       const response: MessageResponse<T> = await chrome.tabs.sendMessage(
@@ -947,7 +990,15 @@ class App {
       debugLog(`response = ${JSON.stringify(response, null, 2)}`);
       return response;
     } catch (error) {
-      console.error(`Error sending message: ${error}`);
+      // The first attempt doubles as a probe: with on-demand
+      // injection the content script is normally not running yet, so
+      // its failure is expected on every first use and must not be
+      // logged as an error — it would fill the extension's error log
+      // during perfectly normal use. A failure of the retry after
+      // injection is a real problem and stays an error.
+      if (!quietProbe) {
+        console.error(`Error sending message: ${error}`);
+      }
       return null;
     }
   }
