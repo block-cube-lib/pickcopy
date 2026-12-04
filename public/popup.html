@@ -1,18 +1,42 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
-    <title>Scriptable Copy</title>
+    <meta charset="utf-8" />
+    <title>PickCopy</title>
     <style>
       * {
         box-sizing: border-box;
       }
 
+      /* Layout: header, scrollable middle, footer, all in normal flow.
+         Do NOT give html/body height:100% or make the middle a flex-grow
+         scroll area: Chrome sizes the popup from the content's intrinsic
+         height, and a scrollable flex child contributes ~0 to it, which
+         collapsed the whole settings area to a thin strip. Instead the
+         middle is capped with max-height, so the popup grows with the
+         content up to the cap and only the middle scrolls beyond it.
+         The whole popup never exceeds Chrome's 600px popup height. */
       body {
         width: 450px;
-        padding: 12px;
         font-family: Arial, sans-serif;
         margin: 0;
+      }
+
+      .popup-header {
+        padding: 12px 12px 0 12px;
+      }
+
+      .popup-main {
+        max-height: 395px;
         overflow-y: auto;
+        padding: 0 12px;
+      }
+
+      .popup-footer {
+        flex: none;
+        padding: 10px 12px 12px 12px;
+        border-top: 1px solid #ddd;
+        background-color: #fff;
       }
 
       h3 {
@@ -115,6 +139,15 @@
         background-color: #f0f0f0;
       }
 
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+
+      button:disabled:hover {
+        background-color: #fff;
+      }
+
       #addSettingButton {
         font-weight: bold;
         background-color: #e0e0e0;
@@ -128,6 +161,10 @@
 
       #saveSettingButton:hover {
         background-color: #1e88e5;
+      }
+
+      #saveSettingButton:disabled:hover {
+        background-color: #2196f3;
       }
 
       #allSettingsLink {
@@ -149,56 +186,70 @@
         color: green;
         font-weight: bold;
       }
+
+      #errorMessage {
+        color: #d32f2f;
+        margin-bottom: 8px;
+      }
     </style>
   </head>
   <body>
-    <h3>Scriptable Copy</h3>
-    <button id="copyButton">Copy to Clipboard</button>
-    <div class="group" id="previewGroup">
-      <div class="group-title">Preview</div>
-      <textarea id="preview"></textarea>
-      <div class="flex-end">
-        <div class="message" id="copiedMessage">Copied</div>
-        <button id="updatePreviewButton">Update Preview</button>
-      </div>
-    </div>
+    <header class="popup-header">
+      <h3>PickCopy</h3>
+      <button id="copyButton">Copy to Clipboard</button>
+      <div class="message" id="errorMessage"></div>
+    </header>
 
-    <div class="section-title">Setting Selector</div>
-
-    <div class="group">
-      <div style="margin-bottom: 8px">
-        <input
-          type="checkbox"
-          id="urlPatterFilterEnabledCheckBox"
-          value="urlPatternFilterEnabled"
-        />
-        <label for="urlPatterFilterEnabledCheckBox">URL Pattern Filter</label>
-      </div>
-      <select id="settingSelector" size="3"></select>
-      <div class="flex-end" style="margin-bottom: 8px">
-        <button id="addSettingButton">+</button>
-        <button id="editInWindowButton">Edit in Window</button>
-      </div>
-      <div id="customSettingView">
-        <input id="settingName" placeholder="Enter name for the setting" />
-        <textarea
-          id="selectors"
-          placeholder="Enter selectors, one per line"
-        ></textarea>
-        <textarea
-          id="format"
-          placeholder="Enter format string (e.g., 'Title: {Title}, URL: {URL}')"
-        ></textarea>
-        <input id="urlPattern" placeholder="URL Pattern" />
+    <main class="popup-main">
+      <div class="group" id="previewGroup">
+        <div class="group-title">Preview</div>
+        <textarea id="preview"></textarea>
         <div class="flex-end">
-          <div class="message" id="savedMessage">Saved</div>
-          <button id="saveSettingButton">Save Settings</button>
+          <div class="message" id="copiedMessage">Copied</div>
+          <button id="updatePreviewButton">Update Preview</button>
         </div>
       </div>
-    </div>
 
-    <a id="allSettingsLink" href="settings.html" target="_blank"
-    >View All Settings</a>
-    <script type="module" src="./popup.js"></script>
+      <div class="section-title">Setting Selector</div>
+
+      <div class="group">
+        <div style="margin-bottom: 8px">
+          <input
+            type="checkbox"
+            id="urlPatterFilterEnabledCheckBox"
+            value="urlPatternFilterEnabled"
+          />
+          <label for="urlPatterFilterEnabledCheckBox">URL Pattern Filter</label>
+        </div>
+        <select id="settingSelector" size="3"></select>
+        <div class="flex-end" style="margin-bottom: 8px">
+          <button id="addSettingButton">+</button>
+          <button id="pickElementButton">Pick element from page</button>
+          <button id="editInWindowButton">Edit in Window</button>
+        </div>
+        <div id="customSettingView">
+          <input id="settingName" placeholder="Enter name for the setting" />
+          <textarea
+            id="selectors"
+            placeholder="Enter selectors, one per line"
+          ></textarea>
+          <textarea
+            id="format"
+            placeholder="Enter format string (e.g., 'Title: {Title}, URL: {URL}')"
+          ></textarea>
+          <input id="urlPattern" placeholder="URL Pattern" />
+        </div>
+      </div>
+    </main>
+
+    <footer class="popup-footer">
+      <div class="flex-end">
+        <div class="message" id="savedMessage">Saved</div>
+        <button id="saveSettingButton">Save Settings</button>
+      </div>
+      <a id="allSettingsLink" href="settings.html" target="_blank"
+      >View All Settings</a>
+    </footer>
+    <script src="./popup.js"></script>
   </body>
 </html>

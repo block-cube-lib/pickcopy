@@ -1,6 +1,6 @@
 # PickCopy Privacy Policy
 
-_Last updated: 2026-11-11_
+_Last updated: 2026-12-04_
 
 PickCopy is a Chrome extension that copies content from web pages to the
 clipboard according to rules (URL pattern, element selectors, and a format
@@ -22,18 +22,21 @@ built-in export feature, which downloads a JSON file to your own computer.
 
 ## Page access
 
-To perform a copy, PickCopy reads the parts of the current page that your
-own selectors match, formats them with your template, and writes the result
-to your clipboard. This happens entirely inside your browser, only when you
-click the Copy button or pick an element. Page content is never stored or
-sent anywhere.
+When you open the PickCopy popup, it reads the parts of the current
+page that the selected rule's selectors match (along with the page's
+title and URL) to show you a live preview of what would be copied.
+The same read happens when you click the Copy button or use the
+element picker. All of this happens entirely inside your browser.
+Page content is never stored or sent anywhere.
 
 ## Permissions
 
 - `storage` — to save your settings locally.
-- `activeTab` and host access (`<all_urls>`) — your rules can target any
-  site you choose, so the content script must be able to run on the page
-  you are copying from. It only acts on your click.
+- `activeTab` and `scripting` — when you open the popup or start the
+  element picker, PickCopy injects its content script into the
+  current tab only, so it can read the elements your rules match. No
+  content script runs on a page until you open the extension on that
+  tab, and nothing runs in the background.
 - `clipboardWrite` — to place the copied text on your clipboard.
 
 ## Contact
@@ -46,7 +49,7 @@ https://github.com/block-cube-lib/pickcopy
 
 # PickCopy プライバシーポリシー
 
-_最終更新: 2026-11-11_
+_最終更新: 2026-12-04_
 
 PickCopy は、あなた自身が定義したルール（URLパターン、要素セレクタ、
 書式テンプレート）に従って、Webページの内容をクリップボードへコピーする
@@ -68,17 +71,21 @@ PickCopy は、個人データ・利用データを一切収集・送信・販�
 
 ## ページへのアクセスについて
 
-コピーを実行する際、PickCopy はあなたのセレクタに一致する現在のページの
-部分を読み取り、テンプレートで整形してクリップボードに書き込みます。
-これはすべてブラウザ内で、Copyボタンのクリックまたは要素のピック操作の
-ときにのみ行われます。ページの内容が保存・送信されることはありません。
+PickCopy のポップアップを開くと、コピーされる内容のプレビューを
+表示するため、選択中のルールのセレクタに一致する現在のページの部分
+（およびページのタイトルと URL）を読み取ります。Copy ボタンの
+クリック時や要素のピック操作時も同様の読み取りを行います。
+これはすべてブラウザ内で完結します。ページの内容が保存・送信
+されることはありません。
 
 ## 権限について
 
 - `storage` — 設定をローカルに保存するため
-- `activeTab` とホストアクセス（`<all_urls>`）— ルールの対象はあなたが
-  選ぶ任意のサイトになるため、コピー元のページでコンテンツスクリプトが
-  動作する必要があります。動作するのはクリックしたときだけです
+- `activeTab` と `scripting` — ポップアップを開くときや要素ピッカーを
+  開始するときに、現在のタブにだけコンテンツスクリプトを注入し、
+  ルールに一致する要素を読み取るため。そのタブで拡張機能を開くまで
+  ページ上では何も動作せず、バックグラウンドで動作することも
+  ありません
 - `clipboardWrite` — コピーしたテキストをクリップボードに置くため
 
 ## お問い合わせ

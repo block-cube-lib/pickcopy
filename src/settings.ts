@@ -1,9 +1,21 @@
-import { Setting } from './setting.ts';
+import { parseSelectorsInput, Setting } from './setting.ts';
+import { parseImportedSettings } from './setting_import.ts';
+import { loadStorageData, saveStorageData } from './storage.ts';
 
 type StorageCache = {
   settings: Setting[];
   lastSelectedSettingIdDict: { [key: string]: string };
 };
+
+// Loads the settings data in normalized form: settings and the
+// last-selected dict are always present, even on a fresh install.
+async function loadCache(): Promise<StorageCache> {
+  const data = await loadStorageData();
+  return {
+    settings: data.settings as unknown as Setting[],
+    lastSelectedSettingIdDict: data.lastSelectedSettingIdDict,
+  };
+}
 
 class SettingsPage {
   private settingId: string | null = null;
@@ -104,15 +116,17 @@ class SettingsPage {
   // === Edit Setting View Implementation ===
 
   private async loadSetting() {
-    const cache: StorageCache = await chrome.storage.sync.get(null);
+    const cache = await loadCache();
     const savedSettings = cache.settings ?? [];
     this.setting = savedSettings.find((s) => s.id === this.settingId) ?? null;
   }
 
   private populateForm() {
     if (!this.setting) {
-      document.body.innerHTML =
-        `<h1>Error: Setting with ID "${this.settingId}" not found.</h1>`;
+      const error = document.createElement('h1');
+      error.textContent =
+        `Error: Setting with ID "${this.settingId}" not found.`;
+      document.body.replaceChildren(error);
       return;
     }
     this.nameInput.value = this.setting.name;
@@ -124,23 +138,41 @@ class SettingsPage {
   private async saveSetting() {
     if (!this.setting || !this.settingId) return;
 
-    const cache: StorageCache = await chrome.storage.sync.get(null);
+    // Reload immediately before writing, and write back only the
+    // settings list: saving the whole cache would also write the
+    // last-selected dict as loaded here, erasing choices the popup
+    // recorded in the meantime.
+    const cache = await loadCache();
     const settings = cache.settings ?? [];
     const settingIndex = settings.findIndex((s) => s.id === this.settingId);
 
-    if (settingIndex > -1) {
-      const updatedSetting = new Setting(
-        this.settingId,
-        this.nameInput.value,
-        this.urlPatternInput.value,
-        this.selectorsInput.value.split('\n').filter((s) => s.trim() !== ''),
-        this.formatInput.value,
+    if (settingIndex === -1) {
+      // The setting was deleted (e.g. from the list view) after this
+      // window opened. Say so instead of silently doing nothing.
+      alert(
+        'This setting no longer exists. It may have been deleted in another window.',
       );
-      settings[settingIndex] = updatedSetting;
-      cache.settings = settings;
-      await chrome.storage.sync.set(cache);
-      this.showSavedMessage();
+      return;
     }
+
+    const updatedSetting = new Setting(
+      this.settingId,
+      this.nameInput.value,
+      this.urlPatternInput.value,
+      parseSelectorsInput(this.selectorsInput.value),
+      this.formatInput.value,
+    );
+    settings[settingIndex] = updatedSetting;
+    try {
+      await saveStorageData({ settings });
+    } catch (e) {
+      alert(`Failed to save the setting: ${e}`);
+      return;
+    }
+    // Keep the in-memory copy current, so e.g. the Delete
+    // confirmation below refers to the setting by its new name.
+    this.setting = updatedSetting;
+    this.showSavedMessage();
   }
 
   private async deleteSetting() {
@@ -151,7 +183,7 @@ class SettingsPage {
     ) {
       return;
     }
-    const cache: StorageCache = await chrome.storage.sync.get(null);
+    const cache = await loadCache();
     cache.settings = (cache.settings ?? []).filter((s) =>
       s.id !== this.settingId
     );
@@ -165,7 +197,12 @@ class SettingsPage {
       }
     }
 
-    await chrome.storage.sync.set(cache);
+    try {
+      await saveStorageData(cache);
+    } catch (e) {
+      alert(`Failed to delete the setting: ${e}`);
+      return;
+    }
     window.close();
   }
 
@@ -179,13 +216,16 @@ class SettingsPage {
   // === All Settings View Implementation ===
 
   private async loadAllSettingsList() {
-    const cache: StorageCache = await chrome.storage.sync.get(null);
+    const cache = await loadCache();
     const settings = cache.settings ?? [];
     this.settingsList.innerHTML = '';
 
     if (settings.length === 0) {
-      this.settingsList.innerHTML =
-        '<div style="color: #666; font-style: italic; margin-bottom: 15px;">No custom settings found.</div>';
+      const empty = document.createElement('div');
+      empty.style.cssText =
+        'color: #666; font-style: italic; margin-bottom: 15px;';
+      empty.textContent = 'No custom settings found.';
+      this.settingsList.appendChild(empty);
       return;
     }
 
@@ -197,40 +237,50 @@ class SettingsPage {
       title.className = 'setting-item-title';
       title.innerText = setting.name || '(Unnamed)';
 
-      const pattern = document.createElement('div');
-      pattern.className = 'setting-item-detail';
-      pattern.innerHTML = `<strong>Pattern:</strong> ${
-        setting.urlPattern || '*'
-      }`;
+      const makeDetail = (label: string, value: string) => {
+        const div = document.createElement('div');
+        div.className = 'setting-item-detail';
+        const strong = document.createElement('strong');
+        strong.textContent = `${label}:`;
+        div.appendChild(strong);
+        div.appendChild(document.createTextNode(` ${value}`));
+        return div;
+      };
 
-      const selectors = document.createElement('div');
-      selectors.className = 'setting-item-detail';
-      selectors.innerHTML = `<strong>Selectors:</strong> ${
-        setting.selectors.join(', ') || '(None)'
-      }`;
-
-      const format = document.createElement('div');
-      format.className = 'setting-item-detail';
-      format.innerHTML = `<strong>Format:</strong> ${setting.format}`;
+      const pattern = makeDetail('Pattern', setting.urlPattern || '*');
+      const selectors = makeDetail(
+        'Selectors',
+        setting.selectors.join(', ') || '(None)',
+      );
+      const format = makeDetail('Format', setting.format);
 
       const deleteBtn = document.createElement('button');
       deleteBtn.className = 'delete-btn';
       deleteBtn.innerText = 'Delete';
       deleteBtn.addEventListener('click', async () => {
         if (confirm(`Are you sure you want to delete "${setting.name}"?`)) {
-          const updatedSettings = settings.filter((s) => s.id !== setting.id);
-          cache.settings = updatedSettings;
+          // Reload fresh data instead of writing back the snapshot
+          // captured when the list was rendered.
+          const freshCache = await loadCache();
+          freshCache.settings = freshCache.settings.filter((s) =>
+            s.id !== setting.id
+          );
 
           // also clean up last selected setting if it was this one
-          if (cache.lastSelectedSettingIdDict) {
-            for (const domain of Object.keys(cache.lastSelectedSettingIdDict)) {
-              if (cache.lastSelectedSettingIdDict[domain] === setting.id) {
-                delete cache.lastSelectedSettingIdDict[domain];
-              }
+          for (
+            const domain of Object.keys(freshCache.lastSelectedSettingIdDict)
+          ) {
+            if (freshCache.lastSelectedSettingIdDict[domain] === setting.id) {
+              delete freshCache.lastSelectedSettingIdDict[domain];
             }
           }
 
-          await chrome.storage.sync.set(cache);
+          try {
+            await saveStorageData(freshCache);
+          } catch (e) {
+            alert(`Failed to delete the setting: ${e}`);
+            return;
+          }
           this.loadAllSettingsList();
         }
       });
@@ -245,20 +295,34 @@ class SettingsPage {
   }
 
   private async exportSettings() {
-    const cache = await chrome.storage.sync.get(null);
-    const dataStr = 'data:text/json;charset=utf-8,' +
-      encodeURIComponent(JSON.stringify(cache, null, 2));
+    const cache = await loadCache();
+    // Export only the settings data itself: internal keys (such as
+    // the picker's pending state) are not part of a settings backup.
+    const exportData = {
+      settings: cache.settings,
+      lastSelectedSettingIdDict: cache.lastSelectedSettingIdDict,
+    };
+    // Go through a Blob: a data: URL has a length limit that a large
+    // settings backup can exceed, silently truncating the export.
+    const blob = new Blob([JSON.stringify(exportData, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
     const downloadAnchorNode = document.createElement('a');
-    downloadAnchorNode.setAttribute('href', dataStr);
-    downloadAnchorNode.setAttribute('download', 'magic_copy_settings.json');
+    downloadAnchorNode.setAttribute('href', url);
+    downloadAnchorNode.setAttribute('download', 'pickcopy_settings.json');
     document.body.appendChild(downloadAnchorNode);
     downloadAnchorNode.click();
     downloadAnchorNode.remove();
+    URL.revokeObjectURL(url);
   }
 
   private handleFileImport(event: Event) {
     const target = event.target as HTMLInputElement;
     const file = target.files?.[0];
+    // Reset the input so choosing the same file again fires 'change'
+    // (and re-imports) instead of being silently ignored.
+    target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
@@ -275,10 +339,13 @@ class SettingsPage {
         alert('Invalid mode. Import cancelled.');
       }
     };
+    reader.onerror = () => {
+      alert('Failed to read the selected file.');
+    };
     reader.readAsText(file);
   }
 
-  private handleTextImport(event: Event) {
+  private async handleTextImport(event: Event) {
     const target = event.target as HTMLTextAreaElement;
     const json = target.value;
     if (!json.trim()) return;
@@ -289,9 +356,14 @@ class SettingsPage {
     );
     const mode = modeInput?.trim() as 'overwrite' | 'newId' | 'ignore' | null;
     if (mode && ['overwrite', 'newId', 'ignore'].includes(mode)) {
-      this.importSettings(json, mode);
-      this.importTextArea.value = '';
-      this.importTextArea.style.display = 'none';
+      // Clear the pasted text only once the import actually
+      // succeeded, so a failed import can be fixed and retried
+      // instead of re-pasted.
+      const succeeded = await this.importSettings(json, mode);
+      if (succeeded) {
+        this.importTextArea.value = '';
+        this.importTextArea.style.display = 'none';
+      }
     } else if (modeInput !== null) {
       alert('Invalid mode. Import cancelled.');
     }
@@ -300,37 +372,22 @@ class SettingsPage {
   private async importSettings(
     json: string,
     mode: 'overwrite' | 'newId' | 'ignore',
-  ) {
+  ): Promise<boolean> {
     try {
-      const importedData = JSON.parse(json);
-      let importedSettings: Setting[] = [];
-
-      if (Array.isArray(importedData)) {
-        importedSettings = importedData;
-      } else if (importedData && Array.isArray(importedData.settings)) {
-        importedSettings = importedData.settings;
-      } else if (importedData && typeof importedData === 'object') {
-        // Old format: { [id]: { pattern/urlPattern, name, selectors, format } }
-        for (const [id, value] of Object.entries(importedData)) {
-          if (value && typeof value === 'object') {
-            const v = value as any;
-            importedSettings.push({
-              id: id,
-              name: v.name || '',
-              urlPattern: v.urlPattern || v.pattern || '',
-              selectors: v.selectors || [],
-              format: v.format || '',
-            });
-          }
-        }
-      }
+      const importedData: unknown = JSON.parse(json);
+      // All entries are validated and normalized (invalid entries are
+      // dropped, preset-ID collisions are re-assigned new UUIDs).
+      const importedSettings = parseImportedSettings(importedData);
 
       if (importedSettings.length === 0) {
         alert('No settings found in the imported data.');
-        return;
+        return false;
       }
 
-      const cache: StorageCache = await chrome.storage.sync.get(null);
+      // Reload immediately before writing, and write back only the
+      // settings list (see saveSetting): the dict in this snapshot
+      // must not overwrite choices the popup recorded meanwhile.
+      const cache = await loadCache();
       const currentSettings = cache.settings ?? [];
       const currentSettingsMap = new Map(currentSettings.map((s) => [s.id, s]));
 
@@ -344,7 +401,7 @@ class SettingsPage {
             currentSettingsMap.set(newId, {
               ...imported,
               id: newId,
-            });
+            } as Setting);
           }
           // if 'ignore', do nothing
         } else {
@@ -352,12 +409,15 @@ class SettingsPage {
         }
       }
 
-      cache.settings = Array.from(currentSettingsMap.values());
-      await chrome.storage.sync.set(cache);
+      await saveStorageData({
+        settings: Array.from(currentSettingsMap.values()),
+      });
       alert('Settings imported successfully!');
       this.loadAllSettingsList();
+      return true;
     } catch (e) {
-      alert(`Failed to parse settings JSON: ${e}`);
+      alert(`Failed to import settings: ${e}`);
+      return false;
     }
   }
 }
